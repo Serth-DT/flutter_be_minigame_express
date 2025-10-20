@@ -25,7 +25,7 @@ export function createRouter(container) {
   router.use(createPuzzleRouter());
   router.use(createRubikRouter(container));
   router.use(createFriendsRouter());
-  router.use(createChatRouter());
+  router.use('/chat', createChatRouter());
   router.use(createInvitesRouter());
   router.use(createMatchesRouter());
   router.use(createUsersRouter());

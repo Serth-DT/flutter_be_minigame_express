@@ -11,8 +11,10 @@ export class AuthService {
   }
 
   async register(payload) {
+    const email = payload.email.trim().toLowerCase();
+
     const existing = await this.prisma.user.findUnique({
-      where: { email: payload.email }
+      where: { email }
     });
 
     if (existing) {
@@ -23,7 +25,7 @@ export class AuthService {
 
     const user = await this.prisma.user.create({
       data: {
-        email: payload.email,
+        email,
         passwordHash,
         displayName: payload.displayName
       },
@@ -39,8 +41,10 @@ export class AuthService {
   }
 
   async validateUser(email, password) {
+    const normalizedEmail = email.trim().toLowerCase();
+
     const user = await this.prisma.user.findUnique({
-      where: { email }
+      where: { email: normalizedEmail }
     });
 
     if (!user) {
@@ -72,7 +76,8 @@ export class AuthService {
   }
 
   async login(payload) {
-    const user = await this.validateUser(payload.email, payload.password);
+    const email = payload.email.trim().toLowerCase();
+    const user = await this.validateUser(email, payload.password);
     const tokens = await this.createSession(user);
 
     return {

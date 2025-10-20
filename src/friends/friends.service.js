@@ -2,8 +2,9 @@ import { FriendStatus } from '@prisma/client';
 import { createError } from '../common/errors/http-error.js';
 
 export class FriendsService {
-  constructor({ prisma }) {
+  constructor({ prisma, presenceService }) {
     this.prisma = prisma;
+    this.presenceService = presenceService;
   }
 
   serializeFriendship(friend, currentUserId) {
@@ -26,20 +27,44 @@ export class FriendsService {
         displayName: otherUser.displayName
       },
       avatarSeed: otherUser.id,
-      isOnline: false,
+      isOnline: this.presenceService?.isOnline(otherUser.id) ?? false,
       lastPlayedGame: null
     };
   }
 
-  async requestFriend(requesterId, targetUserId) {
-    if (requesterId === targetUserId) {
-      throw createError.badRequest('Cannot befriend yourself');
+  async requestFriend(requesterId, payload) {
+    const candidateUserId = payload.userId?.trim();
+    const candidateEmail = payload.email
+      ? payload.email.trim().toLowerCase()
+      : undefined;
+
+    let target = null;
+
+    if (candidateUserId) {
+      if (requesterId === candidateUserId) {
+        throw createError.badRequest('Cannot befriend yourself');
+      }
+      target = await this.prisma.user.findUnique({ where: { id: candidateUserId } });
     }
 
-    const target = await this.prisma.user.findUnique({ where: { id: targetUserId } });
+    if (!target && candidateEmail) {
+      target = await this.prisma.user.findFirst({
+        where: {
+          email: {
+            equals: candidateEmail
+          }
+        }
+      });
+      if (target && target.id === requesterId) {
+        throw createError.badRequest('Cannot befriend yourself');
+      }
+    }
+
     if (!target) {
       throw createError.notFound('User not found');
     }
+
+    const targetUserId = target.id;
 
     const existing = await this.prisma.friend.findFirst({
       where: {
@@ -142,6 +167,30 @@ export class FriendsService {
     return friends.map((friend) => this.serializeFriendship(friend, userId));
   }
 
+  async getFriendUserIds(userId) {
+    const results = await this.prisma.friend.findMany({
+      where: {
+        status: {
+          in: [FriendStatus.ACCEPTED, FriendStatus.PENDING]
+        },
+        OR: [
+          { aId: userId },
+          { bId: userId }
+        ]
+      },
+      select: {
+        aId: true,
+        bId: true
+      }
+    });
+
+    const set = new Set();
+    for (const record of results) {
+      set.add(record.aId === userId ? record.bId : record.aId);
+    }
+    return Array.from(set);
+  }
+
   async removeFriend(userId, friendId) {
     const friend = await this.prisma.friend.findUnique({ where: { id: friendId } });
     if (!friend) {
@@ -156,7 +205,7 @@ export class FriendsService {
 
   async searchFriends(userId, query, limit = 10) {
     const normalized = query.trim();
-    if (normalized.length < 2) {
+    if (normalized.length < 1) {
       return [];
     }
 
@@ -218,7 +267,7 @@ export class FriendsService {
           displayName: candidate.displayName
         },
         avatarSeed: candidate.id,
-        isOnline: false,
+        isOnline: this.presenceService?.isOnline(candidate.id) ?? false,
         lastPlayedGame: null
       };
     });

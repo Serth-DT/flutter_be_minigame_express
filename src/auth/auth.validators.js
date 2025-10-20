@@ -1,5 +1,5 @@
 import { plainToInstance } from 'class-transformer';
-import { validateSync, IsEmail, IsString, MinLength, MaxLength, Matches } from 'class-validator';
+import { validateSync, IsEmail, IsString, MinLength, MaxLength } from 'class-validator';
 import { createError } from '../common/errors/http-error.js';
 
 function __decorate(decorators, target, key, desc) {
@@ -50,12 +50,13 @@ __decorate([
 
 __decorate([
   IsString(),
-  Matches(/^(?=.*[A-Za-z])(?=.*\d)[A-Za-z\d]{8,}$/)
+  MinLength(6),
+  MaxLength(100)
 ], RegisterDto.prototype, 'password', void 0);
 
 __decorate([
   IsString(),
-  MinLength(3),
+  MinLength(2),
   MaxLength(50)
 ], RegisterDto.prototype, 'displayName', void 0);
 
@@ -65,7 +66,7 @@ __decorate([
 
 __decorate([
   IsString(),
-  MinLength(8)
+  MinLength(6)
 ], LoginDto.prototype, 'password', void 0);
 
 __decorate([
@@ -115,4 +116,3 @@ function validateDto(dtoClass, payload) {
 
   return instance;
 }
-

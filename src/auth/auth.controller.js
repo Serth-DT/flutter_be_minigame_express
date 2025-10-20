@@ -19,7 +19,7 @@ export class AuthController {
   login = async (req, res) => {
     const dto = validateLoginDto(req.body);
     const result = await this.authService.login(dto);
-    res.json(result.tokens);
+    res.json(result);
   };
 
   refresh = async (req, res) => {

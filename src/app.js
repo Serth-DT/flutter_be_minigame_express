@@ -88,7 +88,19 @@ export function createApp(container) {
     }
   });
 
-  app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+  // Swagger UI at both /docs and /api-docs
+  app.use('/docs', swaggerUi.serve);
+  app.get('/docs', swaggerUi.setup(swaggerSpec, {
+    customSiteTitle: 'Mini-game API Documentation',
+    customCss: '.swagger-ui .topbar { display: none }',
+  }));
+  
+  // Alias for /api-docs
+  app.use('/api-docs', swaggerUi.serve);
+  app.get('/api-docs', swaggerUi.setup(swaggerSpec, {
+    customSiteTitle: 'Mini-game API Documentation',
+    customCss: '.swagger-ui .topbar { display: none }',
+  }));
 
   const router = createRouter(container);
   app.use(router);

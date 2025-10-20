@@ -64,7 +64,9 @@ export function createConfig() {
       defaultTtlMinutes: parseIntEnv(process.env.INVITE_DEFAULT_TTL_MINUTES, 60)
     },
     matches: {
-      maxConcurrent: parseIntEnv(process.env.MAX_CONCURRENT_MATCHES, 4)
+      maxConcurrent: parseIntEnv(process.env.MAX_CONCURRENT_MATCHES, 4),
+      lobbyTtlMinutes: parseIntEnv(process.env.MATCH_LOBBY_TTL_MINUTES, 30),
+      caroStateTtlSeconds: parseIntEnv(process.env.CARO_STATE_TTL_SECONDS, 6 * 60 * 60)
     },
     websocket: {
       namespace: '/ws'

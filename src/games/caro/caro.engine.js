@@ -3,7 +3,7 @@ const DIRECTIONS = [
   [1, 0],
   [0, 1],
   [1, 1],
-  [1, -1]
+  [1, -1],
 ];
 
 export function createEmptyBoard() {
@@ -46,6 +46,33 @@ export function checkWin(board, x, y, player) {
   return false;
 }
 
+export function getWinningLine(board, x, y, player) {
+  for (const [dx, dy] of DIRECTIONS) {
+    const line = [{ x, y }];
+
+    let nx = x + dx;
+    let ny = y + dy;
+    while (inBounds(nx, ny) && board[nx][ny] === player) {
+      line.push({ x: nx, y: ny });
+      nx += dx;
+      ny += dy;
+    }
+
+    nx = x - dx;
+    ny = y - dy;
+    while (inBounds(nx, ny) && board[nx][ny] === player) {
+      line.push({ x: nx, y: ny });
+      nx -= dx;
+      ny -= dy;
+    }
+
+    if (line.length >= 5) {
+      return line;
+    }
+  }
+  return [];
+}
+
 export function findWinningMove(board, player) {
   const moves = getCandidateMoves(board, 2);
   for (const move of moves) {
@@ -77,7 +104,7 @@ export function getCandidateMoves(board, radius = 2) {
     candidates.add(`${mid}:${mid}`);
   }
   return Array.from(candidates).map((item) => {
-    const [x, y] = item.split(':').map(Number);
+    const [x, y] = item.split(":").map(Number);
     return { x, y };
   });
 }
@@ -123,9 +150,9 @@ function evaluateMove(board, x, y, player) {
 }
 
 export function chooseMove(board, difficulty) {
-  const candidates = getCandidateMoves(board, difficulty === 'EASY' ? 1 : 2);
-  const aiPlayer = 'AI';
-  const humanPlayer = 'HUMAN';
+  const candidates = getCandidateMoves(board, difficulty === "EASY" ? 1 : 2);
+  const aiPlayer = "AI";
+  const humanPlayer = "HUMAN";
 
   // Try winning move
   const winningMove = findWinningMove(board, aiPlayer);
@@ -133,7 +160,7 @@ export function chooseMove(board, difficulty) {
 
   // Block opponent
   const blockMove = findWinningMove(board, humanPlayer);
-  if (blockMove && difficulty !== 'EASY') return blockMove;
+  if (blockMove && difficulty !== "EASY") return blockMove;
 
   let bestMove = candidates[0];
   let bestScore = -Infinity;

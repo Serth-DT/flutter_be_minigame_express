@@ -36,7 +36,13 @@ export function validateSendMessageDto(payload) {
 }
 
 export function validateListMessagesQuery(query) {
-  return validate(ListMessagesQueryDto, query, {
+  // Manually convert limit to number if it's a string
+  const processedQuery = { ...query };
+  if (processedQuery.limit !== undefined && processedQuery.limit !== null) {
+    processedQuery.limit = parseInt(processedQuery.limit, 10);
+  }
+  
+  return validate(ListMessagesQueryDto, processedQuery, {
     transformOptions: {
       enableImplicitConversion: true
     }

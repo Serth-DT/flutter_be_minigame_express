@@ -17,8 +17,8 @@ async function bootstrap() {
 
   setupSocketServer(server, container);
 
-  server.listen(config.port, () => {
-    logger.info({ port: config.port }, 'Server listening');
+  server.listen(config.port, '0.0.0.0', () => {
+    logger.info({ port: config.port, host: '0.0.0.0' }, 'Server listening on all interfaces');
   });
 
   const shutdown = async () => {

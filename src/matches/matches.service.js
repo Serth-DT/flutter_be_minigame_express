@@ -1,50 +1,188 @@
-import { MatchStatus, MatchRole } from '@prisma/client';
-import { createError } from '../common/errors/http-error.js';
+import { MatchStatus, MatchRole } from "@prisma/client";
+import { createError } from "../common/errors/http-error.js";
+import {
+  createEmptyBoard,
+  checkWin,
+  boardFull,
+  getBoardSize,
+  getWinningLine,
+} from "../games/caro/caro.engine.js";
 
 export class MatchesService {
-  constructor({ prisma, io, metrics, logger, config }) {
+  constructor({
+    prisma,
+    redis,
+    io,
+    metrics,
+    logger,
+    config,
+    scoresService,
+    statsService,
+  }) {
     this.prisma = prisma;
+    this.redis = redis;
     this.io = io;
     this.metrics = metrics;
     this.logger = logger;
     this.config = config;
+    this.scoresService = scoresService;
+    this.statsService = statsService;
+    this.caroStateTtlSeconds = Math.max(
+      Number(config?.matches?.caroStateTtlSeconds ?? 6 * 60 * 60),
+      60,
+    );
+  }
+
+  getCaroStateKey(matchId) {
+    return `caro:match:${matchId}`;
+  }
+
+  async loadCaroState(match) {
+    if (!match) return null;
+    const key = this.getCaroStateKey(match.id);
+    if (this.redis) {
+      try {
+        const cached = await this.redis.get(key);
+        if (cached) {
+          this.logger?.debug?.(
+            { matchId: match.id },
+            "caro:state:cache-hit",
+          );
+          return JSON.parse(cached);
+        }
+        this.logger?.debug?.({ matchId: match.id }, "caro:state:cache-miss");
+      } catch (error) {
+        this.logger?.warn(
+          { err: error, matchId: match.id },
+          "Failed to read Caro state from redis",
+        );
+      }
+    }
+
+    const caroConfig = match.config?.caro || {};
+    const ready = {};
+    if (Array.isArray(match.participants)) {
+      for (const participant of match.participants) {
+        ready[participant.userId] = !!participant.ready;
+      }
+    }
+
+    const state = {
+      boardSize: caroConfig.boardSize || getBoardSize(),
+      moves: Array.isArray(caroConfig.moves) ? caroConfig.moves : [],
+      markers: caroConfig.markers || {},
+      nextTurnUserId: caroConfig.nextTurnUserId || null,
+      winnerUserId: caroConfig.winnerUserId || null,
+      status:
+        caroConfig.status ||
+        (match.status === MatchStatus.LIVE ? "ONGOING" : "LOBBY"),
+      winningLine: caroConfig.winningLine || [],
+      difficulty: caroConfig.difficulty || "MEDIUM",
+      ready,
+      startedAt:
+        caroConfig.startedAt ||
+        (match.startedAt ? new Date(match.startedAt).toISOString() : null),
+    };
+
+    this.logger?.debug?.({ matchId: match.id }, "caro:state:rebuild-from-db");
+    await this.saveCaroState(match.id, state);
+    return state;
+  }
+
+  async saveCaroState(matchId, state) {
+    if (!this.redis || !matchId || !state) return;
+    try {
+      await this.redis.set(
+        this.getCaroStateKey(matchId),
+        JSON.stringify(state),
+        "EX",
+        this.caroStateTtlSeconds,
+      );
+      this.logger?.debug?.({ matchId }, "caro:state:saved");
+    } catch (error) {
+      this.logger?.warn(
+        { err: error, matchId },
+        "Failed to persist Caro state to redis",
+      );
+    }
+  }
+
+  async clearCaroState(matchId) {
+    if (!this.redis || !matchId) return;
+    try {
+      await this.redis.del(this.getCaroStateKey(matchId));
+    } catch (error) {
+      this.logger?.warn(
+        { err: error, matchId },
+        "Failed to clear Caro state in redis",
+      );
+    } finally {
+      this.logger?.debug?.({ matchId }, "caro:state:cleared");
+    }
   }
 
   async createFromInvite(invite, guestUserId) {
-    const existing = await this.prisma.match.findUnique({ where: { inviteId: invite.id } });
+    const existing = await this.prisma.match.findUnique({
+      where: { inviteId: invite.id },
+    });
     if (existing) {
       return this.getMatch(existing.id);
     }
 
     const maxConcurrent = this.config?.matches?.maxConcurrent;
+    const lobbyTtlMinutes = this.config?.matches?.lobbyTtlMinutes;
+    const lobbyCutoff =
+      lobbyTtlMinutes && lobbyTtlMinutes > 0
+        ? new Date(Date.now() - lobbyTtlMinutes * 60 * 1000)
+        : null;
+
     if (maxConcurrent && maxConcurrent > 0) {
-      const statuses = [MatchStatus.LOBBY, MatchStatus.LIVE];
+      const statusFilters = [{ status: MatchStatus.LIVE }];
+      if (lobbyCutoff) {
+        statusFilters.push({
+          status: MatchStatus.LOBBY,
+          createdAt: { gte: lobbyCutoff },
+        });
+      } else {
+        statusFilters.push({ status: MatchStatus.LOBBY });
+      }
+
+      const baseFilter = {
+        OR: statusFilters,
+      };
+
       const [hostActive, guestActive] = await Promise.all([
         this.prisma.match.count({
           where: {
-            status: { in: statuses },
+            ...baseFilter,
             participants: {
-              some: { userId: invite.fromUserId }
-            }
-          }
+              some: { userId: invite.fromUserId },
+            },
+          },
         }),
         this.prisma.match.count({
           where: {
-            status: { in: statuses },
+            ...baseFilter,
             participants: {
-              some: { userId: guestUserId }
-            }
-          }
-        })
+              some: { userId: guestUserId },
+            },
+          },
+        }),
       ]);
 
       if (hostActive >= maxConcurrent) {
-        throw createError.badRequest('Host has reached maximum concurrent matches');
+        throw createError.badRequest(
+          "Host has reached maximum concurrent matches",
+        );
       }
       if (guestActive >= maxConcurrent) {
-        throw createError.badRequest('Guest has reached maximum concurrent matches');
+        throw createError.badRequest(
+          "Guest has reached maximum concurrent matches",
+        );
       }
     }
+
+    const config = this.buildInitialConfig(invite, guestUserId);
 
     const match = await this.prisma.match.create({
       data: {
@@ -52,29 +190,88 @@ export class MatchesService {
         status: MatchStatus.LOBBY,
         inviteId: invite.id,
         seed: invite.payload?.seed ?? null,
-        config: invite.payload || {},
+        config,
         participants: {
           createMany: {
             data: [
               {
                 userId: invite.fromUserId,
                 role: MatchRole.HOST,
-                ready: false
+                ready: false,
               },
               {
                 userId: guestUserId,
                 role: MatchRole.GUEST,
-                ready: false
-              }
-            ]
-          }
-        }
-      }
+                ready: false,
+              },
+            ],
+          },
+        },
+      },
     });
 
+    if (invite.gameType === "CARO") {
+      const caroConfig = config.caro;
+      const ready = {
+        [invite.fromUserId]: false,
+        [guestUserId]: false,
+      };
+      await this.saveCaroState(match.id, {
+        boardSize: caroConfig.boardSize,
+        moves: [],
+        markers: caroConfig.markers,
+        nextTurnUserId: caroConfig.nextTurnUserId,
+        winnerUserId: null,
+        status: "LOBBY",
+        winningLine: [],
+        difficulty: caroConfig.difficulty || "MEDIUM",
+        ready,
+        startedAt: null,
+      });
+    }
+
     await this.emitMatchUpdate(match.id);
+    if (invite.gameType === "CARO") {
+      await this.emitCaroState(match.id);
+    }
 
     return this.getMatch(match.id);
+  }
+
+  buildInitialConfig(invite, guestUserId) {
+    const base = invite.payload
+      ? JSON.parse(JSON.stringify(invite.payload))
+      : {};
+    if (invite.gameType === "CARO") {
+      const rawPayload =
+        invite.payload && typeof invite.payload === "object"
+          ? invite.payload
+          : {};
+      const incoming =
+        rawPayload.caro && typeof rawPayload.caro === "object"
+          ? rawPayload.caro
+          : rawPayload;
+      const difficulty =
+        typeof incoming.difficulty === "string"
+          ? incoming.difficulty.toUpperCase()
+          : typeof rawPayload.difficulty === "string"
+            ? rawPayload.difficulty.toUpperCase()
+            : "MEDIUM";
+      base.caro = {
+        boardSize: getBoardSize(),
+        moves: [],
+        nextTurnUserId: invite.fromUserId,
+        status: "LOBBY",
+        winnerUserId: null,
+        winningLine: [],
+        difficulty,
+        markers: {
+          [invite.fromUserId]: "HOST",
+          [guestUserId]: "GUEST",
+        },
+      };
+    }
+    return base;
   }
 
   async getMatch(matchId) {
@@ -83,14 +280,28 @@ export class MatchesService {
       include: {
         participants: {
           include: {
-            user: true
-          }
+            user: true,
+          },
         },
-        invite: true
-      }
+        invite: true,
+      },
     });
     if (!match) {
-      throw createError.notFound('Match not found');
+      throw createError.notFound("Match not found");
+    }
+    if (match.gameType === "CARO") {
+      const caroState = await this.loadCaroState(match);
+      match.config = {
+        ...(match.config || {}),
+        caro: caroState,
+      };
+      if (caroState?.ready) {
+        match.participants = match.participants.map((participant) => ({
+          ...participant,
+          ready:
+            caroState.ready[participant.userId] ?? participant.ready ?? false,
+        }));
+      }
     }
     return this.serializeMatch(match);
   }
@@ -100,81 +311,170 @@ export class MatchesService {
       where: {
         matchId_userId: {
           matchId,
-          userId
-        }
+          userId,
+        },
       },
       include: {
-        match: true
-      }
+        match: {
+          include: {
+            participants: true,
+          },
+        },
+      },
     });
 
     if (!participant) {
-      throw createError.notFound('Participant not found');
+      throw createError.notFound("Participant not found");
     }
     if (participant.match.status !== MatchStatus.LOBBY) {
-      throw createError.badRequest('Match already started or finished');
+      throw createError.badRequest("Match already started or finished");
     }
+    const gameType = participant.match.gameType;
+    let caroStateEmitted = false;
 
+    this.logger?.debug?.({
+      event: "caro:setReady:beforePersist",
+      matchId,
+      userId,
+      ready,
+      gameType,
+    });
     await this.prisma.matchParticipant.update({
       where: {
         matchId_userId: {
           matchId,
-          userId
-        }
+          userId,
+        },
       },
-      data: { ready }
+      data: { ready },
     });
+
+    let caroState =
+      gameType === "CARO" ? await this.loadCaroState(participant.match) : null;
+    if (caroState) {
+      const readyState = { ...(caroState.ready || {}) };
+      readyState[userId] = ready;
+      caroState.ready = readyState;
+      if (!ready) {
+        caroState.status = "LOBBY";
+      }
+    }
 
     const readyParticipants = await this.prisma.matchParticipant.findMany({
       where: { matchId },
-      select: { ready: true }
+      select: { ready: true },
+    });
+
+    this.logger?.debug?.({
+      event: "caro:setReady:loaded",
+      matchId,
+      userId,
+      ready,
+      caroState,
     });
 
     const allReady = readyParticipants.every((p) => p.ready);
+    this.logger?.debug?.({
+      event: "caro:setReady:readyCheck",
+      matchId,
+      userId,
+      ready,
+      allReady,
+      readyParticipants,
+      caroState,
+    });
     if (allReady) {
+      const startedAt = new Date();
+      const config =
+        participant.match.config != null
+          ? JSON.parse(JSON.stringify(participant.match.config))
+          : {};
+      let configUpdate = null;
+      if (participant.match.gameType === "CARO" && config.caro) {
+        config.caro.status = "ONGOING";
+        config.caro.startedAt = startedAt.toISOString();
+        configUpdate = config;
+      }
+
       const updatedMatch = await this.prisma.match.update({
         where: { id: matchId },
         data: {
           status: MatchStatus.LIVE,
-          startedAt: new Date()
-        }
+          startedAt,
+          ...(configUpdate ? { config: configUpdate } : {}),
+        },
       });
       if (this.metrics?.matchesStartedCounter) {
-        this.metrics.matchesStartedCounter.inc({ gameType: updatedMatch.gameType });
+        this.metrics.matchesStartedCounter.inc({
+          gameType: updatedMatch.gameType,
+        });
       }
-      await this.emitMatchEvent(matchId, 'match:start', {
+      await this.emitMatchEvent(matchId, "match:start", {
         matchId,
         gameType: updatedMatch.gameType,
         seed: updatedMatch.seed,
-        config: updatedMatch.config
+        config: updatedMatch.config,
       });
+      if (caroState) {
+        caroState.status = "ONGOING";
+        caroState.startedAt = startedAt.toISOString();
+        await this.saveCaroState(matchId, caroState);
+        this.logger?.debug?.({
+          event: "caro:setReady:allReady",
+          matchId,
+          readyState: caroState.ready,
+          status: caroState.status,
+        });
+        if (configUpdate && gameType === "CARO") {
+          await this.emitCaroState(matchId);
+          caroStateEmitted = true;
+        }
+      }
     }
 
     await this.emitMatchUpdate(matchId);
+    if (gameType === "CARO" && caroState) {
+      if (!caroStateEmitted) {
+        await this.saveCaroState(matchId, caroState);
+      }
+      this.logger?.debug?.({
+        matchId,
+        userId,
+        readyState: caroState.ready,
+        status: caroState.status,
+      }, "caro:ready:update");
+      await this.emitCaroState(matchId);
+    }
   }
 
   async cancelMatch(userId, matchId) {
     const match = await this.getMatch(matchId);
     const host = match.participants.find((p) => p.role === MatchRole.HOST);
     if (!host || host.userId !== userId) {
-      throw createError.forbidden('Only the host can cancel match');
+      throw createError.forbidden("Only the host can cancel match");
     }
     if (match.status !== MatchStatus.LOBBY) {
-      throw createError.badRequest('Cannot cancel after start');
+      throw createError.badRequest("Cannot cancel after start");
     }
 
     await this.prisma.match.update({
       where: { id: matchId },
       data: {
-        status: MatchStatus.CANCELED
-      }
+        status: MatchStatus.CANCELED,
+      },
     });
 
     if (this.metrics?.matchesFinishedCounter) {
-      this.metrics.matchesFinishedCounter.inc({ gameType: match.gameType, result: 'canceled' });
+      this.metrics.matchesFinishedCounter.inc({
+        gameType: match.gameType,
+        result: "canceled",
+      });
     }
 
-    await this.emitMatchEvent(matchId, 'match:finish', { matchId, reason: 'canceled' });
+    await this.emitMatchEvent(matchId, "match:finish", {
+      matchId,
+      reason: "canceled",
+    });
     await this.emitMatchUpdate(matchId);
   }
 
@@ -184,30 +484,465 @@ export class MatchesService {
       return match;
     }
 
+    const updateData = {
+      status: MatchStatus.FINISHED,
+      finishedAt: new Date(),
+    };
+    if (payload?.caroState) {
+      updateData.config = {
+        ...(match.config || {}),
+        caro: payload.caroState,
+      };
+    }
+
     const updated = await this.prisma.match.update({
       where: { id: matchId },
-      data: {
-        status: MatchStatus.FINISHED,
-        finishedAt: new Date()
-      }
+      data: updateData,
     });
 
     if (this.metrics?.matchesFinishedCounter) {
       this.metrics.matchesFinishedCounter.inc({
         gameType: updated.gameType,
-        result: payload?.result || 'completed'
+        result: payload?.result || "completed",
       });
     }
 
-    await this.emitMatchEvent(matchId, 'match:finish', {
+    await this.emitMatchEvent(matchId, "match:finish", {
       matchId,
       winnerUserId: payload?.winnerUserId || null,
-      reason: payload?.reason || 'completed'
+      reason: payload?.reason || "completed",
     });
 
     await this.emitMatchUpdate(matchId);
+    if (payload?.caroState) {
+      await this.saveCaroState(matchId, payload.caroState);
+    } else if (match.gameType === "CARO") {
+      await this.clearCaroState(matchId);
+    }
 
     return this.getMatch(matchId);
+  }
+
+  async recordCaroMove(matchId, userId, move) {
+    const match = await this.prisma.match.findUnique({
+      where: { id: matchId },
+      include: {
+        participants: {
+          include: {
+            user: true,
+          },
+        },
+        invite: true,
+      },
+    });
+
+    if (!match) {
+      throw createError.notFound("Match not found");
+    }
+
+    if (match.gameType !== "CARO") {
+      throw createError.badRequest("Not a Caro match");
+    }
+
+    const participants = [...match.participants].sort((a, b) => {
+      if (a.role === MatchRole.HOST && b.role !== MatchRole.HOST) return -1;
+      if (a.role !== MatchRole.HOST && b.role === MatchRole.HOST) return 1;
+      return new Date(a.joinedAt).getTime() - new Date(b.joinedAt).getTime();
+    });
+
+    const participantIds = participants.map(
+      (participant) => participant.userId,
+    );
+    if (!participantIds.includes(userId)) {
+      throw createError.forbidden("Not a participant of match");
+    }
+
+    const caroState = await this.loadCaroState({
+      ...match,
+      participants,
+    });
+    const boardSize = caroState?.boardSize || getBoardSize();
+    const markers = caroState?.markers ?? {
+      [participants[0].userId]: "HOST",
+      ...(participants[1] ? { [participants[1].userId]: "GUEST" } : {}),
+    };
+    const difficulty =
+      typeof caroState?.difficulty === "string"
+        ? caroState.difficulty.toUpperCase()
+        : "MEDIUM";
+
+    const moves = Array.isArray(caroState?.moves) ? [...caroState.moves] : [];
+    const nextTurnUserId =
+      caroState?.nextTurnUserId ?? participants[0].userId;
+    if (nextTurnUserId !== userId) {
+      throw createError.badRequest("Not your turn");
+    }
+
+    const x = Number(move?.x);
+    const y = Number(move?.y);
+    if (!Number.isInteger(x) || !Number.isInteger(y)) {
+      throw createError.badRequest("Invalid move coordinates");
+    }
+
+    if (x < 0 || y < 0 || x >= boardSize || y >= boardSize) {
+      throw createError.badRequest("Move out of bounds");
+    }
+
+    const board = createEmptyBoard();
+    for (const existing of moves) {
+      board[existing.x][existing.y] = existing.marker;
+    }
+
+    if (board[x][y]) {
+      throw createError.badRequest("Cell already occupied");
+    }
+
+    const marker =
+      markers[userId] || (userId === participants[0].userId ? "HOST" : "GUEST");
+    board[x][y] = marker;
+
+    const newMove = {
+      x,
+      y,
+      userId,
+      marker,
+      playedAt: new Date().toISOString(),
+    };
+
+    moves.push(newMove);
+
+    const win = checkWin(board, x, y, marker);
+    const winningLine = win ? getWinningLine(board, x, y, marker) : [];
+    const draw = !win && boardFull(board);
+
+    const opponentIndex =
+      (participantIds.indexOf(userId) + 1) % participantIds.length;
+    const nextPlayer = win || draw ? null : participantIds[opponentIndex];
+
+    const updatedState = {
+      difficulty,
+      boardSize,
+      moves,
+      markers,
+      nextTurnUserId: nextPlayer,
+      winnerUserId: win ? userId : null,
+      status: win ? "WIN" : draw ? "DRAW" : "ONGOING",
+      winningLine,
+      ready: caroState?.ready || {},
+      startedAt: caroState?.startedAt || null,
+    };
+
+    await this.saveCaroState(matchId, updatedState);
+    await this.emitCaroState(matchId);
+
+    let finalMatch = null;
+
+    if (win) {
+      finalMatch = await this.finishMatch(matchId, {
+        winnerUserId: userId,
+        result: "completed",
+        reason: "completed",
+        caroState: updatedState,
+      });
+    } else if (draw) {
+      finalMatch = await this.finishMatch(matchId, {
+        result: "draw",
+        reason: "draw",
+        caroState: updatedState,
+      });
+    }
+
+    if (finalMatch) {
+      await this.createCaroScores(finalMatch, updatedState);
+    }
+
+    return {
+      status: updatedState.status,
+      winnerUserId: updatedState.winnerUserId,
+      draw,
+      nextTurnUserId: updatedState.nextTurnUserId,
+      moves,
+      winningLine,
+    };
+  }
+
+  async emitCaroState(matchId) {
+    if (!this.io) return;
+    const match = await this.prisma.match.findUnique({
+      where: { id: matchId },
+      include: {
+        participants: {
+          include: {
+            user: true,
+          },
+        },
+      },
+    });
+    if (!match) return;
+
+    const caroState = await this.loadCaroState(match);
+    if (!caroState) return;
+
+    const payload = {
+      matchId,
+      boardSize: caroState.boardSize || getBoardSize(),
+      moves: Array.isArray(caroState.moves) ? caroState.moves : [],
+      nextTurnUserId: caroState.nextTurnUserId || null,
+      status: caroState.status || "ONGOING",
+      winnerUserId: caroState.winnerUserId || null,
+      draw: caroState.status === "DRAW" || false,
+      winningLine: caroState.winningLine || [],
+      markers: caroState.markers || {},
+      participants: match.participants.map((participant) => ({
+        userId: participant.userId,
+        displayName: participant.user?.displayName || "Player",
+        role: participant.role,
+        ready: caroState.ready?.[participant.userId] ?? participant.ready,
+      })),
+      difficulty: caroState.difficulty || "MEDIUM",
+    };
+
+    this.io.to(`match:${matchId}`).emit("caro:state", payload);
+  }
+
+  async createCaroScores(match, caroState) {
+    if (!this.scoresService || !match || !match.participants?.length) {
+      return;
+    }
+
+    const moves = Array.isArray(caroState?.moves) ? caroState.moves : [];
+    if (moves.length === 0) {
+      return;
+    }
+    const winnerUserId = caroState?.winnerUserId || null;
+    const isDraw =
+      caroState?.status === "DRAW" || caroState?.draw || (!winnerUserId && moves.length > 0);
+
+    const startedAt = match.startedAt ? new Date(match.startedAt) : null;
+    const finishedAt = match.finishedAt ? new Date(match.finishedAt) : new Date();
+    const durationMs =
+      startedAt && finishedAt
+        ? Math.max(0, finishedAt.getTime() - startedAt.getTime())
+        : 0;
+
+    const difficulty =
+      typeof caroState?.difficulty === "string"
+        ? caroState.difficulty.toUpperCase()
+        : "MEDIUM";
+
+    await Promise.all(
+      match.participants.map(async (participant) => {
+        if (participant.scoreId) {
+          return;
+        }
+
+        const userId = participant.userId;
+        const myMoves = moves.filter((move) => move.userId === userId).length;
+        const opponentMoves = moves.length - myMoves;
+
+        let scoreResult = "DRAW";
+        if (winnerUserId) {
+          scoreResult = winnerUserId === userId ? "WIN" : "LOSE";
+        } else if (!isDraw) {
+          scoreResult = "DRAW";
+        }
+
+        const statsOutcome = scoreResult === "LOSE" ? "LOSS" : scoreResult;
+
+        const idempotencyKey = `match:${match.id}:caro:${userId}`;
+
+        try {
+          const score = await this.scoresService.createScore(
+            userId,
+            {
+              gameType: "CARO",
+              difficulty,
+              durationMs,
+              mistakes: 0,
+              meta: {
+                matchId: match.id,
+                result: scoreResult,
+                myMoves,
+                opponentMoves,
+              },
+            },
+            idempotencyKey,
+          );
+
+          await this.prisma.matchParticipant.update({
+            where: {
+              matchId_userId: {
+                matchId: match.id,
+                userId,
+              },
+            },
+            data: {
+              scoreId: score.id,
+            },
+          });
+
+          if (this.statsService) {
+            await this.statsService.recordEvent(userId, {
+              gameType: "CARO",
+              difficulty,
+              outcome: statsOutcome,
+              durationMs,
+              moves: myMoves,
+              mistakes: 0,
+              points: score.points,
+              meta: {
+                opponentMoves,
+                matchId: match.id,
+              },
+            });
+          }
+        } catch (error) {
+          this.logger?.warn(
+            { err: error, matchId: match.id, userId },
+            "Failed to record Caro score",
+          );
+        }
+      }),
+    );
+  }
+
+  async recordRaceSubmission(matchId, userId, submission) {
+    const match = await this.prisma.match.findUnique({
+      where: { id: matchId },
+      include: {
+        participants: true,
+      },
+    });
+
+    if (!match) {
+      throw createError.notFound("Match not found");
+    }
+
+    const baseConfig = match.config
+      ? JSON.parse(JSON.stringify(match.config))
+      : {};
+    const raceState = baseConfig.race ?? {};
+    const submissions = raceState.submissions ?? {};
+
+    const existing = submissions[userId] ?? {};
+    const record = {
+      points: submission.points ?? 0,
+      durationMs: submission.durationMs ?? null,
+      mistakes: submission.mistakes ?? 0,
+      submittedAt: submission.submittedAt
+        ? new Date(submission.submittedAt).toISOString()
+        : new Date().toISOString(),
+    };
+
+    const attempts = (existing.attempts ?? 0) + 1;
+    const totalDurationMs =
+      (existing.totalDurationMs ?? 0) + (record.durationMs ?? 0);
+
+    const previousBest = existing.best ?? null;
+    const best =
+      !previousBest ||
+      record.points > (previousBest.points ?? 0) ||
+      (record.points === (previousBest.points ?? 0) &&
+        (record.mistakes ?? Number.MAX_SAFE_INTEGER) <
+          (previousBest.mistakes ?? Number.MAX_SAFE_INTEGER)) ||
+      (record.points === (previousBest.points ?? 0) &&
+        (record.mistakes ?? Number.MAX_SAFE_INTEGER) ===
+          (previousBest.mistakes ?? Number.MAX_SAFE_INTEGER) &&
+        (record.durationMs ?? Number.MAX_SAFE_INTEGER) <
+          (previousBest.durationMs ?? Number.MAX_SAFE_INTEGER))
+        ? record
+        : previousBest;
+
+    submissions[userId] = {
+      attempts,
+      totalDurationMs,
+      best,
+      last: record,
+    };
+
+    baseConfig.race = {
+      ...raceState,
+      submissions,
+    };
+
+    await this.prisma.match.update({
+      where: { id: matchId },
+      data: { config: baseConfig },
+    });
+
+    const participantIds = match.participants.map(
+      (participant) => participant.userId,
+    );
+    const completed = participantIds.every((id) => submissions[id]?.best);
+
+    let winnerUserId = null;
+    let draw = false;
+
+    if (completed && participantIds.length >= 2) {
+      const ranked = participantIds
+        .map((id) => ({
+          userId: id,
+          stats: submissions[id]?.best ?? {},
+        }))
+        .sort((a, b) => {
+          const aStats = a.stats || {};
+          const bStats = b.stats || {};
+
+          const pointsDiff = (bStats.points ?? 0) - (aStats.points ?? 0);
+          if (pointsDiff !== 0) {
+            return pointsDiff;
+          }
+
+          const mistakeDiff = (aStats.mistakes ?? 0) - (bStats.mistakes ?? 0);
+          if (mistakeDiff !== 0) {
+            return mistakeDiff;
+          }
+
+          const aDuration = aStats.durationMs ?? Number.MAX_SAFE_INTEGER;
+          const bDuration = bStats.durationMs ?? Number.MAX_SAFE_INTEGER;
+          if (aDuration !== bDuration) {
+            return aDuration - bDuration;
+          }
+
+          const aSubmitted = aStats.submittedAt
+            ? new Date(aStats.submittedAt).getTime()
+            : Number.MAX_SAFE_INTEGER;
+          const bSubmitted = bStats.submittedAt
+            ? new Date(bStats.submittedAt).getTime()
+            : Number.MAX_SAFE_INTEGER;
+          if (aSubmitted !== bSubmitted) {
+            return aSubmitted - bSubmitted;
+          }
+
+          return 0;
+        });
+
+      const top = ranked[0];
+
+      const isTie = ranked.every((entry) => {
+        const stats = entry.stats || {};
+        return (
+          (stats.points ?? 0) === (top.stats?.points ?? 0) &&
+          (stats.mistakes ?? 0) === (top.stats?.mistakes ?? 0) &&
+          (stats.durationMs ?? Number.MAX_SAFE_INTEGER) ===
+            (top.stats?.durationMs ?? Number.MAX_SAFE_INTEGER)
+        );
+      });
+
+      if (isTie) {
+        draw = true;
+      } else {
+        winnerUserId = top.userId;
+      }
+    }
+
+    return {
+      submissions,
+      completed,
+      winnerUserId: draw ? null : winnerUserId,
+      draw,
+      config: baseConfig,
+    };
   }
 
   async emitMatchUpdate(matchId) {
@@ -220,12 +955,20 @@ export class MatchesService {
         userId: participant.userId,
         displayName: participant.displayName,
         role: participant.role,
-        ready: participant.ready
+        ready: participant.ready,
       })),
-      config: state.config
+      config: state.config,
     };
-    this.io.to(`match:${matchId}`).emit('lobby:state', payload);
-    this.io.to(`match:${matchId}`).emit('lobby:update', payload);
+    
+    // Emit to match room (for users already in lobby)
+    this.io.to(`match:${matchId}`).emit("lobby:state", payload);
+    this.io.to(`match:${matchId}`).emit("lobby:update", payload);
+    
+    // Also emit directly to each participant's user room
+    // This ensures they get the update even if they haven't joined the match room yet
+    state.participants.forEach((participant) => {
+      this.io.to(`user:${participant.userId}`).emit("match:update", payload);
+    });
   }
 
   async emitMatchEvent(matchId, event, payload) {
@@ -235,12 +978,17 @@ export class MatchesService {
 
   async joinLobby(matchId, socket) {
     const match = await this.getMatch(matchId);
-    const isParticipant = match.participants.some((participant) => participant.userId === socket.data.userId);
+    const isParticipant = match.participants.some(
+      (participant) => participant.userId === socket.data.userId,
+    );
     if (!isParticipant) {
-      throw createError.forbidden('Not a participant of match');
+      throw createError.forbidden("Not a participant of match");
     }
     socket.join(`match:${matchId}`);
     await this.emitMatchUpdate(matchId);
+    if (match.gameType === "CARO") {
+      await this.emitCaroState(matchId);
+    }
     return match;
   }
 
@@ -255,15 +1003,16 @@ export class MatchesService {
       startedAt: match.startedAt,
       finishedAt: match.finishedAt,
       inviteId: match.inviteId,
-      participants: match.participants?.map((participant) => ({
-        id: participant.id,
-        userId: participant.userId,
-        displayName: participant.user?.displayName,
-        role: participant.role,
-        ready: participant.ready,
-        scoreId: participant.scoreId,
-        joinedAt: participant.joinedAt
-      })) || [],
+      participants:
+        match.participants?.map((participant) => ({
+          id: participant.id,
+          userId: participant.userId,
+          displayName: participant.user?.displayName,
+          role: participant.role,
+          ready: participant.ready,
+          scoreId: participant.scoreId,
+          joinedAt: participant.joinedAt,
+        })) || [],
       invite: match.invite
         ? {
             id: match.invite.id,
@@ -272,9 +1021,9 @@ export class MatchesService {
             toUserId: match.invite.toUserId,
             payload: match.invite.payload,
             status: match.invite.status,
-            expiresAt: match.invite.expiresAt
+            expiresAt: match.invite.expiresAt,
           }
-        : null
+        : null,
     };
   }
 }

@@ -13,6 +13,7 @@ import { ChatService } from "./chat/chat.service.js";
 import { InvitesService } from "./invites/invites.service.js";
 import { MatchesService } from "./matches/matches.service.js";
 import { StatsService } from "./stats/stats.service.js";
+import { PresenceService } from "./presence/presence.service.js";
 
 export function registerModules(container) {
   container.register({
@@ -30,6 +31,7 @@ export function registerModules(container) {
     chatService: asClass(ChatService).singleton(),
     matchesService: asClass(MatchesService).singleton(),
     invitesService: asClass(InvitesService).singleton(),
+    presenceService: asClass(PresenceService).singleton(),
   });
 
   // Module-specific registrations will be chained here.

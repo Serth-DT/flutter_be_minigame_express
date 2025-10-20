@@ -12,7 +12,7 @@ export class FriendsController {
 
   request = async (req, res) => {
     const dto = validateFriendRequestDto(req.body);
-    const friend = await this.friendsService.requestFriend(req.user.id, dto.userId);
+    const friend = await this.friendsService.requestFriend(req.user.id, dto);
     res.status(201).json(friend);
   };
 

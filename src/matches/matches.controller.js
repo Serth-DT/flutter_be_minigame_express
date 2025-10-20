@@ -1,4 +1,4 @@
-import { validateMatchParams, validateReadyDto } from './matches.validators.js';
+import { validateMatchParams, validateReadyDto, validateMoveDto } from './matches.validators.js';
 
 export class MatchesController {
   constructor({ matchesService }) {
@@ -15,6 +15,16 @@ export class MatchesController {
     const params = validateMatchParams(req.params);
     const dto = validateReadyDto(req.body);
     await this.matchesService.setReady(req.user.id, params.id, dto.ready);
+    res.status(204).send();
+  };
+
+  makeMove = async (req, res) => {
+    const params = validateMatchParams(req.params);
+    const dto = validateMoveDto(req.body);
+    await this.matchesService.recordCaroMove(params.id, req.user.id, {
+      x: dto.x,
+      y: dto.y
+    });
     res.status(204).send();
   };
 

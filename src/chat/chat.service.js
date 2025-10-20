@@ -11,7 +11,9 @@ export class ChatService {
   async ensureFriendship(userId, otherUserId) {
     const friend = await this.prisma.friend.findFirst({
       where: {
-        status: FriendStatus.ACCEPTED,
+        status: {
+          in: [FriendStatus.ACCEPTED, FriendStatus.PENDING]
+        },
         OR: [
           { aId: userId, bId: otherUserId },
           { aId: otherUserId, bId: userId }
@@ -46,7 +48,14 @@ export class ChatService {
       }
     });
 
-    await this.emitToUser(payload.userId, 'chat:message', message);
+    try {
+      // Emit tới người nhận ngay lập tức
+      await this.emitToUser(payload.userId, 'chat:message', message);
+      this.logger.info({ messageId: message.id, from: userId, to: payload.userId }, 'Message sent and emitted successfully');
+    } catch (emitError) {
+      this.logger.warn({ messageId: message.id, error: emitError }, 'Message saved but failed to emit');
+      // Message vẫn được lưu vào database, chỉ có vấn đề với real-time notification
+    }
 
     return message;
   }
@@ -97,7 +106,21 @@ export class ChatService {
   }
 
   async emitToUser(userId, event, payload) {
-    if (!this.io) return;
-    this.io.to(`user:${userId}`).emit(event, payload);
+    this.logger.info({ userId, event, hasIo: !!this.io }, 'emitToUser called');
+    
+    if (!this.io) {
+      this.logger.warn({ userId, event }, 'Socket.IO not available for emit');
+      return;
+    }
+
+    try {
+      const targetRoom = `user:${userId}`;
+      this.logger.info({ userId, event, room: targetRoom, payload }, 'Emitting message to room');
+      this.io.to(targetRoom).emit(event, payload);
+      this.logger.info({ userId, event, room: targetRoom }, 'Message emitted successfully');
+    } catch (error) {
+      this.logger.error({ userId, event, error }, 'Failed to emit message');
+      throw error;
+    }
   }
 }
