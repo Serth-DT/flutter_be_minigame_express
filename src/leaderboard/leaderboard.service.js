@@ -5,6 +5,7 @@ const PERIODS = {
   month: 30,
   all: null,
 };
+const SCORE_FETCH_MULTIPLIER = 5;
 
 export class LeaderboardService {
   constructor({ prisma }) {
@@ -28,7 +29,9 @@ export class LeaderboardService {
       since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
     }
 
-    let scores = await this.prisma.score.findMany({
+    const take = Math.max(query.limit, query.limit * SCORE_FETCH_MULTIPLIER);
+
+    let scoresRaw = await this.prisma.score.findMany({
       where: {
         gameId: game.id,
         ...(since ? { createdAt: { gte: since } } : {}),
@@ -38,14 +41,14 @@ export class LeaderboardService {
         { durationMs: "asc" },
         { createdAt: "asc" },
       ],
-      take: query.limit,
+      take,
       include: {
         user: true,
       },
     });
 
-    if (scores.length === 0 && since) {
-      scores = await this.prisma.score.findMany({
+    if (scoresRaw.length === 0 && since) {
+      scoresRaw = await this.prisma.score.findMany({
         where: {
           gameId: game.id,
         },
@@ -54,14 +57,23 @@ export class LeaderboardService {
           { durationMs: "asc" },
           { createdAt: "asc" },
         ],
-        take: query.limit,
+        take,
         include: {
           user: true,
         },
       });
     }
 
-    if (scores.length === 0) {
+    const uniqueScores = [];
+    const seenUserIds = new Set();
+    for (const score of scoresRaw) {
+      if (seenUserIds.has(score.userId)) continue;
+      uniqueScores.push(score);
+      seenUserIds.add(score.userId);
+      if (uniqueScores.length >= query.limit) break;
+    }
+
+    if (uniqueScores.length === 0) {
       const stats = await this.prisma.gameStat.findMany({
         where: { gameType: query.game },
         orderBy: [
@@ -86,7 +98,7 @@ export class LeaderboardService {
       }));
     }
 
-    return scores.map((score, index) => ({
+    return uniqueScores.slice(0, query.limit).map((score, index) => ({
       rank: index + 1,
       userId: score.userId,
       userName: score.user.displayName,

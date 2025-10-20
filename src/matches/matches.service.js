@@ -10,6 +10,102 @@ import {
 
 const CARO_MARKERS = ["X", "O"];
 
+const LEGACY_MARKER_MAP = {
+  HOST: CARO_MARKERS[0],
+  HUMAN: CARO_MARKERS[0],
+  PLAYER1: CARO_MARKERS[0],
+  GUEST: CARO_MARKERS[1],
+  AI: CARO_MARKERS[1],
+  PLAYER2: CARO_MARKERS[1],
+};
+
+function normalizeMarkerValue(raw, fallback) {
+  if (!raw && fallback) return fallback;
+  const markerString = (raw ?? "").toString().trim();
+  if (!markerString) return fallback ?? null;
+  const upper = markerString.toUpperCase();
+  if (LEGACY_MARKER_MAP[upper]) {
+    return LEGACY_MARKER_MAP[upper];
+  }
+  if (CARO_MARKERS.includes(upper)) {
+    return upper;
+  }
+  if (markerString.length === 1) {
+    const single = markerString.toUpperCase();
+    if (CARO_MARKERS.includes(single)) {
+      return single;
+    }
+  }
+  return fallback ?? null;
+}
+
+function nextAvailableMarker(used) {
+  for (const marker of CARO_MARKERS) {
+    if (!used.has(marker)) {
+      return marker;
+    }
+  }
+  return CARO_MARKERS[0];
+}
+
+function normalizeCaroStateMarkers(state, participants = []) {
+  if (!state) return state;
+
+  const sortedParticipants = Array.isArray(participants)
+    ? [...participants].sort((a, b) => {
+        if (a.role === MatchRole.HOST && b.role !== MatchRole.HOST) return -1;
+        if (a.role !== MatchRole.HOST && b.role === MatchRole.HOST) return 1;
+        return new Date(a.joinedAt || 0).getTime() -
+          new Date(b.joinedAt || 0).getTime();
+      })
+    : [];
+
+  const usedMarkers = new Set();
+  const assignments = new Map();
+  const rawMarkers =
+    state.markers && typeof state.markers === "object" ? state.markers : {};
+
+  for (const participant of sortedParticipants) {
+    const userId = participant.userId;
+    const normalized =
+      normalizeMarkerValue(rawMarkers[userId], null) ??
+      nextAvailableMarker(usedMarkers);
+    assignments.set(userId, normalized);
+    usedMarkers.add(normalized);
+  }
+
+  for (const [userId, marker] of Object.entries(rawMarkers)) {
+    if (assignments.has(userId)) continue;
+    const normalized =
+      normalizeMarkerValue(marker, null) ?? nextAvailableMarker(usedMarkers);
+    assignments.set(userId, normalized);
+    usedMarkers.add(normalized);
+  }
+
+  const normalizedMarkers = Object.fromEntries(assignments.entries());
+
+  if (Array.isArray(state.moves)) {
+    state.moves = state.moves.map((move) => {
+      const assigned =
+        assignments.get(move.userId) ??
+        normalizeMarkerValue(move.marker, null) ??
+        nextAvailableMarker(usedMarkers);
+      if (!assignments.has(move.userId)) {
+        assignments.set(move.userId, assigned);
+        normalizedMarkers[move.userId] = assigned;
+        usedMarkers.add(assigned);
+      }
+      return {
+        ...move,
+        marker: assigned,
+      };
+    });
+  }
+
+  state.markers = normalizedMarkers;
+  return state;
+}
+
 export class MatchesService {
   constructor({
     prisma,
@@ -69,7 +165,7 @@ export class MatchesService {
       }
     }
 
-    const state = {
+    const state = normalizeCaroStateMarkers({
       boardSize: caroConfig.boardSize || getBoardSize(),
       moves: Array.isArray(caroConfig.moves) ? caroConfig.moves : [],
       markers: caroConfig.markers || {},
@@ -84,7 +180,7 @@ export class MatchesService {
       startedAt:
         caroConfig.startedAt ||
         (match.startedAt ? new Date(match.startedAt).toISOString() : null),
-    };
+    }, match.participants || []);
 
     this.logger?.debug?.({ matchId: match.id }, "caro:state:rebuild-from-db");
     await this.saveCaroState(match.id, state);
@@ -418,6 +514,7 @@ export class MatchesService {
         config: updatedMatch.config,
       });
       if (caroState) {
+        normalizeCaroStateMarkers(caroState, participant.match.participants);
         caroState.status = "ONGOING";
         caroState.startedAt = startedAt.toISOString();
         await this.saveCaroState(matchId, caroState);
@@ -437,6 +534,7 @@ export class MatchesService {
     await this.emitMatchUpdate(matchId);
     if (gameType === "CARO" && caroState) {
       if (!caroStateEmitted) {
+        normalizeCaroStateMarkers(caroState, participant.match.participants);
         await this.saveCaroState(matchId, caroState);
       }
       this.logger?.debug?.({
@@ -517,6 +615,10 @@ export class MatchesService {
 
     await this.emitMatchUpdate(matchId);
     if (payload?.caroState) {
+      normalizeCaroStateMarkers(
+        payload.caroState,
+        match.participants || [],
+      );
       await this.saveCaroState(matchId, payload.caroState);
     } else if (match.gameType === "CARO") {
       await this.clearCaroState(matchId);
@@ -597,7 +699,16 @@ export class MatchesService {
 
     const board = createEmptyBoard();
     for (const existing of moves) {
-      board[existing.x][existing.y] = existing.marker;
+      const fallbackMarker =
+        markers[existing.userId] ??
+        (participants[0]?.userId === existing.userId
+          ? CARO_MARKERS[0]
+          : CARO_MARKERS[1]);
+      const normalizedExistingMarker =
+        normalizeMarkerValue(existing.marker, fallbackMarker) ||
+        fallbackMarker;
+      markers[existing.userId] = normalizedExistingMarker;
+      board[existing.x][existing.y] = normalizedExistingMarker;
     }
 
     if (board[x][y]) {
@@ -644,7 +755,14 @@ export class MatchesService {
       startedAt: caroState?.startedAt || null,
     };
 
-    await this.saveCaroState(matchId, updatedState);
+    const normalizedState = normalizeCaroStateMarkers(
+      {
+        ...updatedState,
+      },
+      participants,
+    );
+
+    await this.saveCaroState(matchId, normalizedState);
     await this.emitCaroState(matchId);
 
     let finalMatch = null;
@@ -654,27 +772,27 @@ export class MatchesService {
         winnerUserId: userId,
         result: "completed",
         reason: "completed",
-        caroState: updatedState,
+        caroState: normalizedState,
       });
     } else if (draw) {
       finalMatch = await this.finishMatch(matchId, {
         result: "draw",
         reason: "draw",
-        caroState: updatedState,
+        caroState: normalizedState,
       });
     }
 
     if (finalMatch) {
-      await this.createCaroScores(finalMatch, updatedState);
+      await this.createCaroScores(finalMatch, normalizedState);
     }
 
     return {
-      status: updatedState.status,
-      winnerUserId: updatedState.winnerUserId,
-      draw,
-      nextTurnUserId: updatedState.nextTurnUserId,
-      moves,
-      winningLine,
+      status: normalizedState.status,
+      winnerUserId: normalizedState.winnerUserId,
+      draw: normalizedState.status === "DRAW" ? true : draw,
+      nextTurnUserId: normalizedState.nextTurnUserId,
+      moves: normalizedState.moves,
+      winningLine: normalizedState.winningLine,
     };
   }
 
