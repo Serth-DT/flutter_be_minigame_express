@@ -8,6 +8,8 @@ import {
   getWinningLine,
 } from "../games/caro/caro.engine.js";
 
+const CARO_MARKERS = ["X", "O"];
+
 export class MatchesService {
   constructor({
     prisma,
@@ -266,8 +268,8 @@ export class MatchesService {
         winningLine: [],
         difficulty,
         markers: {
-          [invite.fromUserId]: "HOST",
-          [guestUserId]: "GUEST",
+          [invite.fromUserId]: CARO_MARKERS[0],
+          [guestUserId]: CARO_MARKERS[1],
         },
       };
     }
@@ -562,10 +564,15 @@ export class MatchesService {
       participants,
     });
     const boardSize = caroState?.boardSize || getBoardSize();
-    const markers = caroState?.markers ?? {
-      [participants[0].userId]: "HOST",
-      ...(participants[1] ? { [participants[1].userId]: "GUEST" } : {}),
+    const markers = {
+      ...(caroState?.markers || {}),
     };
+    if (participants[0] && !markers[participants[0].userId]) {
+      markers[participants[0].userId] = CARO_MARKERS[0];
+    }
+    if (participants[1] && !markers[participants[1].userId]) {
+      markers[participants[1].userId] = CARO_MARKERS[1];
+    }
     const difficulty =
       typeof caroState?.difficulty === "string"
         ? caroState.difficulty.toUpperCase()
@@ -597,8 +604,13 @@ export class MatchesService {
       throw createError.badRequest("Cell already occupied");
     }
 
-    const marker =
-      markers[userId] || (userId === participants[0].userId ? "HOST" : "GUEST");
+    if (!markers[userId]) {
+      markers[userId] =
+        userId === participants[0].userId
+          ? CARO_MARKERS[0]
+          : CARO_MARKERS[1];
+    }
+    const marker = markers[userId];
     board[x][y] = marker;
 
     const newMove = {
