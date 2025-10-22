@@ -54,7 +54,8 @@ export function createConfig() {
     rubik: {
       solverTimeoutMs: parseIntEnv(process.env.RUBIK_SOLVER_TIMEOUT_MS, 60_000),
       cacheTtlSeconds: parseIntEnv(process.env.RUBIK_CACHE_TTL_S, 300),
-      solverWorkers: parseIntEnv(process.env.RUBIK_SOLVER_WORKERS, 2)
+      solverWorkers: parseIntEnv(process.env.RUBIK_SOLVER_WORKERS, 2),
+      visionServiceUrl: process.env.RUBIK_VISION_URL || ''
     },
     metrics: {
       prefix: process.env.METRICS_PREFIX || 'minigame_'
