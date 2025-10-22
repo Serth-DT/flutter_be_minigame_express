@@ -25,6 +25,7 @@ export class RubikService {
       ? payload.facelets.toUpperCase()
       : await this.obtainFaceletsFromVision(payload.images);
     this.validateFacelets(facelets);
+    this.logFaceOrientation(facelets);
 
     const normalized = facelets.toUpperCase();
     const stateHash = createHash('sha1').update(normalized).digest('hex');
@@ -58,6 +59,39 @@ export class RubikService {
     });
 
     return { ...result, cached: false };
+  }
+
+  logFaceOrientation(facelets) {
+    if (typeof facelets !== 'string' || facelets.length !== 54) {
+      return;
+    }
+
+    const faceMeta = [
+      { name: 'Up', code: 'U', color: 'yellow', start: 0 },
+      { name: 'Right', code: 'R', color: 'red', start: 9 },
+      { name: 'Front', code: 'F', color: 'green', start: 18 },
+      { name: 'Down', code: 'D', color: 'white', start: 27 },
+      { name: 'Left', code: 'L', color: 'orange', start: 36 },
+      { name: 'Back', code: 'B', color: 'blue', start: 45 }
+    ];
+
+    for (const face of faceMeta) {
+      const slice = facelets.slice(face.start, face.start + 9);
+      const center = slice[4];
+      const logPayload = {
+        face: face.name,
+        expectedCenter: face.code,
+        center,
+        color: face.color,
+        stickers: slice
+      };
+
+      if (center !== face.code) {
+        this.logger.warn(logPayload, 'Rubik face orientation mismatch');
+      } else {
+        this.logger.info(logPayload, 'Rubik face orientation');
+      }
+    }
   }
 
   async runWithSlot(task) {
