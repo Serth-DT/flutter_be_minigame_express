@@ -73,8 +73,8 @@ export function getWinningLine(board, x, y, player) {
   return [];
 }
 
-export function findWinningMove(board, player) {
-  const moves = getCandidateMoves(board, 2);
+export function findWinningMove(board, player, radius = 2) {
+  const moves = getCandidateMoves(board, radius);
   for (const move of moves) {
     board[move.x][move.y] = player;
     const isWinning = checkWin(board, move.x, move.y, player);
@@ -150,22 +150,24 @@ function evaluateMove(board, x, y, player) {
 }
 
 export function chooseMove(board, difficulty) {
-  const candidates = getCandidateMoves(board, difficulty === "EASY" ? 1 : 2);
+  const level =
+    typeof difficulty === "string" ? difficulty.toUpperCase() : "MEDIUM";
+  const searchRadius = level === "HARD" ? 3 : level === "MEDIUM" ? 2 : 1;
+  const candidates = getCandidateMoves(board, searchRadius);
   const aiPlayer = "AI";
   const humanPlayer = "HUMAN";
 
   // Try winning move
-  const winningMove = findWinningMove(board, aiPlayer);
+  const winningMove = findWinningMove(board, aiPlayer, searchRadius);
   if (winningMove) return winningMove;
 
   // Block opponent
-  const blockMove = findWinningMove(board, humanPlayer);
-  if (blockMove && difficulty !== "EASY") return blockMove;
+  if (level !== "EASY") {
+    const blockMove = findWinningMove(board, humanPlayer, searchRadius);
+    if (blockMove) return blockMove;
+  }
 
-  let bestMove = candidates[0];
-  let bestScore = -Infinity;
-
-  for (const move of candidates) {
+  const scoredMoves = candidates.map((move) => {
     board[move.x][move.y] = aiPlayer;
     const attackScore = evaluateMove(board, move.x, move.y, aiPlayer);
     board[move.x][move.y] = null;
@@ -174,14 +176,36 @@ export function chooseMove(board, difficulty) {
     const defenseScore = evaluateMove(board, move.x, move.y, humanPlayer);
     board[move.x][move.y] = null;
 
-    const total = attackScore * 1.2 + defenseScore;
-    if (total > bestScore) {
-      bestScore = total;
-      bestMove = move;
-    }
+    return {
+      move,
+      attackScore,
+      defenseScore,
+      score: attackScore * 1.2 + defenseScore,
+    };
+  });
+
+  if (scoredMoves.length === 0) {
+    return candidates[0];
   }
 
-  return bestMove;
+  if (level === "EASY") {
+    const sorted = [...scoredMoves].sort((a, b) => a.score - b.score);
+    const poolSize = Math.max(1, Math.ceil(sorted.length * 0.4));
+    const pool = sorted.slice(0, poolSize);
+    return pool[Math.floor(Math.random() * pool.length)].move;
+  }
+
+  if (level === "MEDIUM") {
+    const sorted = [...scoredMoves].sort((a, b) => b.score - a.score);
+    const poolSize = Math.max(1, Math.ceil(sorted.length * 0.3));
+    const pool = sorted.slice(0, poolSize);
+    return pool[Math.floor(Math.random() * pool.length)].move;
+  }
+
+  return scoredMoves.reduce(
+    (best, current) => (current.score > best.score ? current : best),
+    scoredMoves[0],
+  ).move;
 }
 
 export function boardFull(board) {

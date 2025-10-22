@@ -15,6 +15,8 @@ import { MatchesService } from "./matches/matches.service.js";
 import { StatsService } from "./stats/stats.service.js";
 import { PresenceService } from "./presence/presence.service.js";
 
+
+// Đăng ký services nghiệp vụ vào container 
 export function registerModules(container) {
   container.register({
     healthService: asClass(HealthService).singleton(),
@@ -34,5 +36,5 @@ export function registerModules(container) {
     presenceService: asClass(PresenceService).singleton(),
   });
 
-  // Module-specific registrations will be chained here.
+  
 }
