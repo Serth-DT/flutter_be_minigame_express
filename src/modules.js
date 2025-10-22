@@ -8,6 +8,7 @@ import { SudokuService } from "./games/sudoku/sudoku.service.js";
 import { CaroService } from "./games/caro/caro.service.js";
 import { PuzzleService } from "./games/puzzle/puzzle.service.js";
 import { RubikService } from "./games/rubik/rubik.service.js";
+import { RubikVisionService } from "./games/rubik/rubik-vision.service.js";
 import { FriendsService } from "./friends/friends.service.js";
 import { ChatService } from "./chat/chat.service.js";
 import { InvitesService } from "./invites/invites.service.js";
@@ -28,6 +29,7 @@ export function registerModules(container) {
     sudokuService: asClass(SudokuService).singleton(),
     caroService: asClass(CaroService).singleton(),
     puzzleService: asClass(PuzzleService).singleton(),
+    rubikVisionService: asClass(RubikVisionService).singleton(),
     rubikService: asClass(RubikService).singleton(),
     friendsService: asClass(FriendsService).singleton(),
     chatService: asClass(ChatService).singleton(),

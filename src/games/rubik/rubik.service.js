@@ -8,11 +8,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export class RubikService {
-  constructor({ redis, config, metrics, logger }) {
+  constructor({ redis, config, metrics, logger, rubikVisionService }) {
     this.redis = redis;
     this.config = config;
     this.metrics = metrics;
     this.logger = logger;
+    this.visionService = rubikVisionService;
     this.workerPath = path.join(__dirname, 'rubik.worker.js');
     this.activeWorkers = 0;
     this.waitQueue = [];
@@ -120,44 +121,22 @@ export class RubikService {
   }
 
   async obtainFaceletsFromVision(images) {
-    const visionUrl = this.config?.rubik?.visionServiceUrl;
-    if (!visionUrl) {
-      throw createError.internal('Vision service URL not configured');
-    }
-
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 10_000);
-
-      const response = await fetch(`${visionUrl.replace(/\/$/, '')}/detect/cube`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ images }),
-        signal: controller.signal
-      });
-
-      clearTimeout(timeout);
-
-      if (!response.ok) {
-        this.logger.error({ status: response.status }, 'Vision service failed');
-        throw createError.internal('Vision service failed to detect cube');
+      if (!this.visionService) {
+        throw new Error('Vision service not available');
       }
 
-      const data = await response.json();
-      if (!data?.facelets) {
+      const detection = await this.visionService.detectCube(images);
+      const facelets = detection?.facelets ?? detection;
+      if (!facelets) {
+        this.logger.error('Rubik vision service returned empty result');
         throw createError.internal('Vision service returned invalid payload');
       }
 
-      return String(data.facelets);
+      return String(facelets);
     } catch (error) {
-      if (error.name === 'AbortError') {
-        throw createError.internal('Vision service timeout');
-      }
-      if (error.statusCode) {
-        throw error;
-      }
       this.logger.error({ err: error }, 'Vision service call failed');
-      throw createError.internal('Unable to contact vision service');
+      throw createError.internal('Vision service failed to detect cube');
     }
   }
 
