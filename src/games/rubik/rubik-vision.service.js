@@ -1,12 +1,15 @@
 import cv from '@techstark/opencv-js';
-import { logger } from '../../common/logger.js';
 
 /**
  * Rubik Cube Detection Service using OpenCV.js
  * Native Node.js implementation with @techstark/opencv-js
  */
 export class RubikVisionService {
-  constructor() {
+  constructor({ logger }) {
+    this.logger = logger?.child
+      ? logger.child({ module: 'RubikVisionService' })
+      : logger ?? console;
+
     this.faceColors = {
       'U': [0, 255, 255],    // Yellow (BGR)
       'R': [0, 0, 255],     // Red (BGR)
@@ -31,7 +34,7 @@ export class RubikVisionService {
     }
 
     try {
-      logger.info('Starting cube detection with OpenCV.js');
+      this.logger.info('Starting cube detection with OpenCV.js');
 
       // Decode base64 images to OpenCV Mat
       const images = base64Images.map(base64 => this.decodeBase64Image(base64));
@@ -41,12 +44,12 @@ export class RubikVisionService {
       for (let i = 0; i < images.length; i++) {
         const stickers = await this.detectStickers(images[i]);
         faceStickers.push(stickers);
-        logger.debug(`Face ${i}: detected ${stickers.length} stickers`);
+        this.logger.debug({ face: i, stickers: stickers.length }, 'Detected stickers for face');
       }
 
       // Auto-detect face order based on center stickers
       const faceOrder = this.detectFaceOrder(faceStickers);
-      logger.info('Detected face order:', faceOrder);
+      this.logger.info({ faceOrder }, 'Detected face order');
 
       // Assign colors to stickers
       const assignments = this.assignColors(faceStickers, faceOrder);
@@ -56,14 +59,14 @@ export class RubikVisionService {
         throw new Error(`Failed to assemble 54 stickers, got ${facelets.length}`);
       }
 
-      logger.info('Detection successful', { facelets, counts: this.countColors(facelets) });
+      this.logger.info({ facelets, counts: this.countColors(facelets) }, 'Detection successful');
 
       // Create visualization
       let visualization = null;
       try {
         visualization = await this.createVisualization(facelets);
       } catch (error) {
-        logger.warn('Visualization failed:', error.message);
+        this.logger.warn({ err: error }, 'Visualization failed');
       }
 
       return {
@@ -72,7 +75,7 @@ export class RubikVisionService {
       };
 
     } catch (error) {
-      logger.error('Cube detection failed:', error);
+      this.logger.error({ err: error }, 'Cube detection failed');
       throw error;
     }
   }
@@ -124,7 +127,7 @@ export class RubikVisionService {
       
       return stickers;
     } catch (error) {
-      logger.warn('Sticker detection failed:', error.message);
+      this.logger.warn({ err: error }, 'Sticker detection failed');
       // Return placeholder colors
       return Array(9).fill({ bgr: [128, 128, 128] });
     }
@@ -331,7 +334,7 @@ export class RubikVisionService {
       return base64;
       
     } catch (error) {
-      logger.error('Visualization creation failed:', error);
+      this.logger.error({ err: error }, 'Visualization creation failed');
       return null;
     }
   }
