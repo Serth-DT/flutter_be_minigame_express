@@ -6,6 +6,8 @@
   "scripts": {
     "start": "node src/main.js",
     "dev": "nodemon src/main.js",
+    "quick-start": "node quick-start.js",
+    "test-opencv": "node test-opencv.js",
     "lint": "eslint .",
     "test": "jest --runInBand --ci --coverage",
     "test:watch": "jest --watch",
@@ -39,6 +41,7 @@
     "helmet": "^8.1.0",
     "ioredis": "^5.8.1",
     "jsonwebtoken": "^9.0.2",
+    "@techstark/opencv-js": "^4.9.0-release.1",
     "pino": "^10.0.0",
     "pino-http": "^11.0.0",
     "prom-client": "^15.1.3",
