@@ -4,6 +4,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createError } from '../../common/errors/http-error.js';
 
+const RUBIK_PALETTE_KEYS = ['U', 'R', 'F', 'D', 'L', 'B'];
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -18,12 +20,18 @@ export class RubikService {
     this.waitQueue = [];
   }
 
-  async solve(payload) {
+  async solve(payload, userId) {
     await this.validatePayload(payload);
+
+    const userPalette = userId ? await this.loadUserPalette(userId) : null;
+    const requestPalette = payload.palette || null;
 
     const facelets = payload.facelets
       ? payload.facelets.toUpperCase()
-      : await this.obtainFaceletsFromVision(payload.images);
+      : await this.obtainFaceletsFromVision(
+        payload.images,
+        requestPalette || userPalette
+      );
     this.validateFacelets(facelets);
     this.logFaceOrientation(facelets);
 
@@ -34,7 +42,11 @@ export class RubikService {
     const cached = await this.redis.get(cacheKey);
     if (cached) {
       const parsed = JSON.parse(cached);
-      return { ...parsed, cached: true };
+      return {
+        ...parsed,
+        cached: true,
+        paletteApplied: Boolean(userPalette || requestPalette)
+      };
     }
 
     const result = await this.runWithSlot(async () => {
@@ -58,7 +70,11 @@ export class RubikService {
       return response;
     });
 
-    return { ...result, cached: false };
+    return {
+      ...result,
+      cached: false,
+      paletteApplied: Boolean(userPalette || requestPalette)
+    };
   }
 
   logFaceOrientation(facelets) {
@@ -67,10 +83,10 @@ export class RubikService {
     }
 
     const faceMeta = [
-      { name: 'Up', code: 'U', color: 'yellow', start: 0 },
+      { name: 'Up', code: 'U', color: 'white', start: 0 },
       { name: 'Right', code: 'R', color: 'red', start: 9 },
       { name: 'Front', code: 'F', color: 'green', start: 18 },
-      { name: 'Down', code: 'D', color: 'white', start: 27 },
+      { name: 'Down', code: 'D', color: 'yellow', start: 27 },
       { name: 'Left', code: 'L', color: 'orange', start: 36 },
       { name: 'Back', code: 'B', color: 'blue', start: 45 }
     ];
@@ -153,7 +169,7 @@ export class RubikService {
     }
   }
 
-  async obtainFaceletsFromVision(images) {
+  async obtainFaceletsFromVision(images, palette) {
     const visionUrl = this.config?.rubik?.visionServiceUrl;
     if (!visionUrl) {
       throw createError.internal('Vision service URL not configured');
@@ -163,10 +179,17 @@ export class RubikService {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 10_000);
 
+      const body = {
+        images
+      };
+      if (palette && typeof palette === 'object') {
+        body.palette = palette;
+      }
+
       const response = await fetch(`${visionUrl.replace(/\/$/, '')}/detect/cube`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ images }),
+        body: JSON.stringify(body),
         signal: controller.signal
       });
 
@@ -193,6 +216,170 @@ export class RubikService {
       this.logger.error({ err: error }, 'Vision service call failed');
       throw createError.internal('Unable to contact vision service');
     }
+  }
+
+  async calibrate(payload, userId) {
+    if (!userId) {
+      throw createError.unauthorized('User context required for calibration');
+    }
+
+    if (!payload.images || !Array.isArray(payload.images) || payload.images.length < 6) {
+      throw createError.badRequest('At least 6 images are required for calibration');
+    }
+
+    const palette = await this.requestCalibrationFromVision(payload.images);
+    const normalized = this.normalizePalette(palette);
+    await this.saveUserPalette(userId, normalized);
+
+    return { palette: normalized };
+  }
+
+  async getPalette(userId) {
+    if (!userId) {
+      throw createError.unauthorized('User context required to fetch palette');
+    }
+
+    const palette = await this.loadUserPalette(userId);
+    return { palette };
+  }
+
+  async savePalette(payload, userId) {
+    if (!userId) {
+      throw createError.unauthorized('User context required to update palette');
+    }
+
+    const normalized = this.normalizePalette(payload.palette, {
+      errorFactory: () => createError.badRequest('Palette must contain 6 colours with RGB values between 0 and 255')
+    });
+    await this.saveUserPalette(userId, normalized);
+
+    return { palette: normalized };
+  }
+
+  async clearPalette(userId) {
+    if (!userId) {
+      throw createError.unauthorized('User context required to clear palette');
+    }
+
+    await this.deleteUserPalette(userId);
+  }
+
+  async requestCalibrationFromVision(images) {
+    const visionUrl = this.config?.rubik?.visionServiceUrl;
+    if (!visionUrl) {
+      throw createError.internal('Vision service URL not configured');
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10_000);
+
+      const response = await fetch(`${visionUrl.replace(/\/$/, '')}/calibrate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ images }),
+        signal: controller.signal
+      });
+
+      clearTimeout(timeout);
+
+      if (!response.ok) {
+        this.logger.error({ status: response.status }, 'Vision calibration failed');
+        throw createError.internal('Vision service failed to calibrate cube');
+      }
+
+      const data = await response.json();
+      if (!data?.palette) {
+        throw createError.internal('Vision service returned invalid calibration payload');
+      }
+
+      return Object.fromEntries(
+        Object.entries(data.palette).map(([key, value]) => [
+          key,
+          Array.isArray(value) ? value.map((v) => Number(v)) : value
+        ])
+      );
+    } catch (error) {
+      if (error.name === 'AbortError') {
+        throw createError.internal('Vision service calibration timeout');
+      }
+      if (error.statusCode) {
+        throw error;
+      }
+      this.logger.error({ err: error }, 'Vision service calibration call failed');
+      throw createError.internal('Unable to contact vision service');
+    }
+  }
+
+  buildPaletteKey(userId) {
+    return `rubik:palette:${userId}`;
+  }
+
+  async loadUserPalette(userId) {
+    try {
+      const stored = await this.redis.get(this.buildPaletteKey(userId));
+      if (!stored) {
+        return null;
+      }
+      const parsed = JSON.parse(stored);
+      return this.normalizePalette(parsed);
+    } catch (error) {
+      this.logger.warn({ err: error, userId }, 'Failed to load Rubik palette from cache');
+      return null;
+    }
+  }
+
+  async saveUserPalette(userId, palette) {
+    try {
+      const normalized = this.normalizePalette(palette);
+      await this.redis.set(this.buildPaletteKey(userId), JSON.stringify(normalized));
+    } catch (error) {
+      this.logger.warn({ err: error, userId }, 'Failed to persist Rubik palette');
+      throw createError.internal('Failed to persist Rubik palette');
+    }
+  }
+
+  async deleteUserPalette(userId) {
+    try {
+      await this.redis.del(this.buildPaletteKey(userId));
+    } catch (error) {
+      this.logger.warn({ err: error, userId }, 'Failed to remove Rubik palette');
+      throw createError.internal('Failed to clear Rubik palette');
+    }
+  }
+
+  normalizePalette(palette, { errorFactory } = {}) {
+    const buildError = typeof errorFactory === 'function'
+      ? errorFactory
+      : () => createError.internal('Invalid palette payload');
+
+    if (!palette || typeof palette !== 'object' || Array.isArray(palette)) {
+      throw buildError();
+    }
+
+    const normalized = {};
+    for (const key of RUBIK_PALETTE_KEYS) {
+      const value = palette[key];
+      if (!Array.isArray(value) || value.length < 3) {
+        throw buildError();
+      }
+
+      const channels = value.slice(0, 3).map((channel) => {
+        const numeric = Number(channel);
+        if (!Number.isFinite(numeric)) {
+          throw buildError();
+        }
+        const rounded = Math.round(numeric);
+        if (rounded < 0 || rounded > 255) {
+          throw buildError();
+        }
+        return Math.max(0, Math.min(255, rounded));
+      });
+
+      normalized[key] = channels;
+    }
+
+    return normalized;
   }
 
   runSolver(facelets) {
