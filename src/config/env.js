@@ -1,6 +1,7 @@
 import dotenv from 'dotenv';
 
-dotenv.config();
+const envFile = process.env.ENV_FILE || '.env';
+dotenv.config({ path: envFile });
 
 const parseIntEnv = (value, fallback) => {
   if (!value) return fallback;

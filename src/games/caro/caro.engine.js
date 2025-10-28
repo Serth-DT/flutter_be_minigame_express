@@ -190,7 +190,7 @@ export function chooseMove(board, difficulty) {
 
   if (level === "EASY") {
     const sorted = [...scoredMoves].sort((a, b) => a.score - b.score);
-    const poolSize = Math.max(1, Math.ceil(sorted.length * 0.4));
+    const poolSize = Math.max(1, Math.ceil(sorted.length * 0.8));
     const pool = sorted.slice(0, poolSize);
     return pool[Math.floor(Math.random() * pool.length)].move;
   }
